@@ -6,6 +6,7 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
+use std::num::NonZeroI64;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime};
 use std::{io, thread};
@@ -39,7 +40,7 @@ const PING_DELAY: Duration = Duration::from_secs(60);
 const NO_PING_DISCONNECT: i32 = 75;
 
 /// Generate a "random" ping ID.
-pub(crate) fn generate_random_id() -> i64 {
+pub(crate) fn generate_random_id() -> NonZeroI64 {
     static LAST_ID: AtomicI64 = AtomicI64::new(0);
 
     while LAST_ID.load(Ordering::SeqCst) == 0 {
@@ -56,7 +57,7 @@ pub(crate) fn generate_random_id() -> i64 {
         }
     }
 
-    LAST_ID.fetch_add(1, Ordering::SeqCst)
+    NonZeroI64::new(LAST_ID.fetch_add(1, Ordering::SeqCst)).unwrap_or(NonZeroI64::MIN)
 }
 
 /// Manages enqueuing requests, matching them to their response, and IO.
@@ -65,6 +66,7 @@ pub struct Sender<T: Transport, M: mtp::Mtp> {
     addr: ServerAddr,
     state: connection::State<T, M>,
     requests: Vec<Request>,
+    last_ping: Option<NonZeroI64>,
     next_ping: Instant,
 }
 
@@ -107,6 +109,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
             addr,
             state: connection::State::new(transport, mtp),
             requests: vec![],
+            last_ping: None,
             next_ping: Instant::now() + PING_DELAY,
         })
     }
@@ -200,7 +203,7 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
                 })
             }
             _ = sleep => {
-                self.on_ping_timeout();
+                self.on_ping_timeout()?;
                 Ok(Vec::new())
             }
         };
@@ -279,19 +282,28 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
     }
 
     /// Handle a ping timeout, meaning we need to enqueue a new ping request.
-    fn on_ping_timeout(&mut self) {
+    fn on_ping_timeout(&mut self) -> Result<(), ReadError> {
+        if self.last_ping.is_some() {
+            return Err(ReadError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "tried sending new ping before matching pong was received",
+            )));
+        }
+
         let ping_id = generate_random_id();
         debug!("enqueueing keepalive ping {}", ping_id);
         let (tx, _rx) = oneshot::channel();
         self.enqueue_body(
             tl::functions::PingDelayDisconnect {
-                ping_id,
+                ping_id: ping_id.get(),
                 disconnect_delay: NO_PING_DISCONNECT,
             }
             .to_bytes(),
             tx,
         );
+        self.last_ping = Some(ping_id);
         self.next_ping = Instant::now() + PING_DELAY;
+        Ok(())
     }
 
     /// Handle errors that occured while performing I/O.
@@ -397,6 +409,14 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
     }
 
     fn process_result(&mut self, result: mtp::RpcResult) {
+        if let Some(ping_id) = self.last_ping
+            && let Ok(req) = tl::types::Pong::from_boxed_bytes(&result.body)
+            // Any pong is fine really, what matters is the connection itself.
+            && ping_id.get() == req.ping_id
+        {
+            self.last_ping = None;
+        }
+
         if let Some(req) = self.pop_request(result.msg_id) {
             let x = result.body;
             assert!(x.len() >= 4);
@@ -562,6 +582,7 @@ pub async fn generate_auth_key<T: Transport>(
         addr: sender.addr,
         state: sender.state.into_encrypted(auth),
         requests: sender.requests,
+        last_ping: sender.last_ping,
         next_ping: Instant::now() + PING_DELAY,
     })
 }
